@@ -1,0 +1,1374 @@
+Scripts em Rstudio utilizados para a raspagem e sistematização de dados jornalísticos sobre bilionários nomeados no segundo governo Trump. O repositório reúne o código de coleta, tratamento e consolidação das informações em uma metafonte prosopográfica para análise sociológica.
+
+library(rvest)
+library(jsonlite)
+library(tidyverse)
+library(tibble)
+library(progressr)
+library(httr)
+
+# coletando as notícias  --------------------------------------------------
+
+pasta <- "C:/Users/hp/Documents/artigo Trump/Trump papper/Nova pasta com notícias"
+
+
+ler_jsons_news <- function(pasta) {
+  # Lista todos os arquivos JSON na pasta com o padrão desejado
+  arquivos <- list.files(path = pasta, pattern = "\\.json", full.names = TRUE)
+  
+  # Lê e extrai o campo 'news' de todos os arquivos
+  noticias <- map(arquivos, function(caminho) {
+    dados <- fromJSON(caminho)
+    as_tibble(dados$news)
+  })
+  
+  # Junta tudo em uma única tibble
+  bind_rows(noticias)
+}
+
+todas_as_noticias_trump <- ler_jsons_news(pasta)
+
+saveRDS(todas_as_noticias_trump,"C:/Users/hp/Documents/artigo Trump/Trump papper/Nova pasta com notícias/noticias_bilionarios.rds")
+
+# tirando as notícias repetidas  ------------------------------------------
+
+
+# Verificar o número de linhas antes de remover duplicatas (opcional)
+cat(paste("Número de linhas antes de remover duplicatas:", nrow(todas_as_noticias_trump), "\n"))
+
+# Remover as linhas duplicadas com base na coluna 'title'
+todas_as_noticias_trump_distintas <- todas_as_noticias_trump %>%
+  distinct(title, .keep_all = TRUE)
+
+# Sobrescrever a tibble original com as linhas distintas
+noticas_petroleoegasbahia <- todas_as_noticias_trump_distintas
+
+# Verificar o número de linhas depois de remover duplicatas (opcional)
+cat(paste("Número de linhas depois de remover duplicatas:", nrow(todas_as_noticias_trump_distintas), "\n"))
+
+# data --------------------------------------------------------------------
+
+# Define a data base
+data_base <- as.Date("2025-08-12")
+
+# Cria nova coluna com data ajustada
+todas_as_noticias_trump_distintas <- todas_as_noticias_trump_distintas %>%
+  mutate(
+    date_fixed = case_when(
+      str_detect(date, "month")  ~ data_base - months(as.numeric(str_extract(date, "\\d+"))),
+      str_detect(date, "week")   ~ data_base - weeks(as.numeric(str_extract(date, "\\d+"))),
+      str_detect(date, "day")    ~ data_base - days(as.numeric(str_extract(date, "\\d+"))),
+      str_detect(date, "hour")   ~ data_base - hours(as.numeric(str_extract(date, "\\d+"))),
+      str_detect(date, "minute") ~ data_base - minutes(as.numeric(str_extract(date, "\\d+"))),
+      TRUE ~ as.Date(NA)
+    )
+  ) %>%
+  # Caso você queira manter só a data no formato dia-mês-ano
+  mutate(date_fixed = as.Date(date_fixed)) 
+
+
+#substuir na por data
+
+# Substituir NA por 2025-06-06
+noticias_trump_sel$date_fixed <- ifelse(is.na(noticias_trump_sel$date_fixed),
+                                        as.Date("2025-06-06"),
+                                        noticias_trump_sel$date_fixed)
+
+# Ordenar por date_fixed em ordem decrescente
+noticias_trump_sel <- noticias_trump_sel %>%
+  arrange(desc(date_fixed))
+
+
+# salvando o dataset arrumado  --------------------------------------------
+saveRDS(noticias_trump_sel, "C:/Users/hp/Documents/artigo Trump/Trump papper/Nova pasta com notícias/noticias_bilionarios_distintas.rds")
+
+# removendo as notícias que já estavam na base antiga ---------------------
+
+library(rvest)
+library(progressr)
+library(httr)
+library(dplyr)
+library(purrr)
+
+#Criar uma função para raspar o conteúdo de uma única notícia
+# Esta função tentará raspar o conteúdo e, em caso de erro, retornará uma mensagem.
+raspar_noticia_unica <- function(link) {
+  
+  # Adicionamos um tryCatch para lidar com erros de forma controlada.
+  # Se ocorrer um erro na raspagem, ele não interrompe o script,
+  # apenas retorna uma mensagem de erro.
+  tryCatch({
+    
+    # Fazemos a requisição HTTP com o pacote 'httr'
+    pagina_web <- httr::GET(link)
+    
+    # Verifica se a requisição foi bem-sucedida (status 200)
+    if (httr::http_error(pagina_web)) {
+      stop("Erro de conexão com a URL.")
+    }
+    
+    # Agora usamos o 'rvest' para ler o conteúdo HTML da página
+    conteudo_html <- rvest::read_html(pagina_web)
+    
+    # Extraímos o texto do corpo da notícia.
+    # O seletor CSS 'p' busca por todos os parágrafos.
+    # Você pode precisar ajustar isso dependendo da estrutura do site.
+    conteudo_texto <- conteudo_html %>%
+      rvest::html_nodes("p") %>%
+      rvest::html_text() %>%
+      paste(collapse = " ")
+    
+    # Se o texto for vazio, retornamos uma mensagem de que não foi encontrado.
+    if (nchar(conteudo_texto) == 0) {
+      return("Nenhum conteúdo de parágrafo encontrado.")
+    }
+    
+    return(conteudo_texto)
+    
+  }, error = function(e) {
+    # Em caso de qualquer erro, capturamos a mensagem e a retornamos.
+    return(paste("Erro de raspagem:", e$message))
+  })
+}
+
+# 3. Criar uma função para raspar todas as notícias com controle de progresso e conexões
+raspar_todas_noticias <- function(links, n_conexoes_limite = 40, pausa = 1.5) {
+  
+  # Usa 'progressr' para criar uma barra de progresso visual
+  p <- progressr::progressor(length(links))
+  
+  # Usamos 'purrr::map_chr' para iterar sobre a lista de links
+  # de forma mais eficiente do que um loop 'for'.
+  # A função 'map_chr' garante que a saída será um vetor de caracteres.
+  resultados <- purrr::map_chr(seq_along(links), function(i) {
+    
+    # Chama a barra de progresso
+    p(message = sprintf("Processando link %d de %d", i, length(links)))
+    
+    # Raspa a notícia usando a função 'raspar_noticia_unica'
+    resultado <- raspar_noticia_unica(links[i])
+    
+    # Fecha as conexões a cada 'n_conexoes_limite'
+    if (i %% n_conexoes_limite == 0) {
+      closeAllConnections()
+      gc() # Força a limpeza de memória, o que pode ajudar a evitar problemas
+    }
+    
+    # Pausa entre as requisições para não sobrecarregar o servidor
+    Sys.sleep(pausa)
+    
+    return(resultado)
+  })
+  
+  return(resultados)
+}
+
+# 4. Implementar o código em sua tibble
+# Assegure que a sua tibble 'noticias_trump_sel' está carregada no ambiente.
+# A função 'raspar_todas_noticias' é chamada dentro de 'with_progress'
+# para exibir a barra de progresso.
+with_progress({
+  todas_as_noticias_trump_distintas$conteudo <- raspar_todas_noticias(
+    links = todas_as_noticias_trump_distintas$link,
+    n_conexoes_limite = 40,
+    pausa = runif(1, 1, 2)
+  )
+})
+
+
+library(rvest)
+library(httr)
+library(xml2)
+
+# Raspando as notícias ----------------------------------------------------
+
+# Função para raspar uma notícia de forma segura
+raspar_noticia_seguro <- function(url, timeout = 30) {
+  # Verificar se a URL é válida
+  if (is.na(url) || url == "" || is.null(url)) {
+    return("URL inválida")
+  }
+  
+  # Usar tryCatch para capturar erros
+  tryCatch({
+    # Configurar User-Agent para evitar bloqueios
+    user_agent <- "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+    
+    # Fazer a requisição HTTP com timeout
+    response <- GET(
+      url, 
+      timeout(timeout),
+      add_headers("User-Agent" = user_agent)
+    )
+    
+    # Verificar se a requisição foi bem-sucedida
+    if (status_code(response) != 200) {
+      return(paste("Erro HTTP:", status_code(response)))
+    }
+    
+    # Parsear o HTML
+    pagina <- read_html(content(response, "text", encoding = "UTF-8"))
+    
+    # Tentar diferentes seletores comuns para extrair o conteúdo
+    # Você pode ajustar estes seletores conforme os sites que está raspando
+    seletores <- c(
+      "article", 
+      ".article-content", 
+      ".post-content", 
+      ".entry-content",
+      ".content",
+      "main",
+      ".story-body",
+      ".article-body",
+      "p"  # fallback para parágrafos
+    )
+    
+    conteudo <- ""
+    
+    for (seletor in seletores) {
+      elementos <- html_nodes(pagina, seletor)
+      if (length(elementos) > 0) {
+        conteudo <- html_text(elementos, trim = TRUE)
+        conteudo <- paste(conteudo, collapse = " ")
+        break
+      }
+    }
+    
+    # Se não encontrou conteúdo, tentar extrair todo o texto
+    if (nchar(conteudo) < 50) {
+      conteudo <- html_text(pagina, trim = TRUE)
+      # Limpar texto excessivo (navegação, menus, etc.)
+      conteudo <- gsub("\\s+", " ", conteudo)
+    }
+    
+    # Limitar tamanho do conteúdo (opcional)
+    if (nchar(conteudo) > 10000) {
+      conteudo <- substr(conteudo, 1, 10000)
+    }
+    
+    return(conteudo)
+    
+  }, error = function(e) {
+    # Retornar mensagem de erro em caso de falha
+    return(paste("Erro ao raspar:", e$message))
+  })
+}
+
+# Função aprimorada para raspar todas as notícias
+raspar_todas_noticias <- function(links, n_conexoes_limite = 50, pausa_min = 1, pausa_max = 3) {
+  # Validar entrada
+  if (length(links) == 0) {
+    stop("Lista de links está vazia")
+  }
+  
+  # Inicializar progress bar
+  pb <- progressr::progressor(length(links))
+  resultado <- vector("character", length(links))
+  
+  cat("Iniciando raspagem de", length(links), "notícias...\n")
+  
+  for (i in seq_along(links)) {
+    # Raspar a notícia
+    resultado[i] <- raspar_noticia_seguro(links[i])
+    
+    # Atualizar progress bar
+    pb(message = paste("Processando", i, "de", length(links)))
+    
+    # Gerenciar conexões a cada N requisições
+    if (i %% n_conexoes_limite == 0) {
+      closeAllConnections()
+      gc()  # Garbage collection
+      cat("Limpeza de conexões realizada na iteração", i, "\n")
+    }
+    
+    # Pausa aleatória entre requisições
+    pausa <- runif(1, pausa_min, pausa_max)
+    Sys.sleep(pausa)
+  }
+  
+  cat("Raspagem concluída!\n")
+  return(resultado)
+}
+
+# Executar a função (cole o código da função primeiro)
+noticias_bilionarios_distintas$conteudo <- raspar_todas_noticias(
+  noticias_bilionarios_distintas$link,
+  n_conexoes_limite = 40,
+  pausa_min = 1,
+  pausa_max = 2
+)
+
+saveRDS(noticias_bilionarios_distintas, "C:/Users/hp/Documents/artigo Trump/Trump papper/Nova pasta com notícias/noticias_bilionarios_distintas.rds")
+
+
+noticias_bilionarios_novatentativa <- noticias_bilionarios_distintas
+
+
+# nova tentativa de raspagem para tentar melhorar os resultados -----------
+
+# Versão melhorada da sua função original (mais simples)
+raspar_noticia_seguro_simples <- function(url, timeout = 30) {
+  if (is.na(url) || url == "" || is.null(url)) {
+    return("URL inválida")
+  }
+  
+  # Lista de User-Agents para rotacionar
+  user_agents <- c(
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 14_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/14.0 Mobile/15E148 Safari/604.1"
+  )
+  
+  tryCatch({
+    # Selecionar User-Agent aleatório
+    ua <- sample(user_agents, 1)
+    
+    # Fazer requisição com headers mais completos
+    response <- httr::GET(
+      url,
+      httr::timeout(timeout),
+      httr::add_headers(
+        "User-Agent" = ua,
+        "Accept" = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language" = "pt-BR,pt;q=0.9,en;q=0.8",
+        "Connection" = "keep-alive"
+      )
+    )
+    
+    if (httr::status_code(response) != 200) {
+      return(paste("Erro HTTP:", httr::status_code(response)))
+    }
+    
+    pagina <- rvest::read_html(httr::content(response, "text", encoding = "UTF-8"))
+    
+    # Seletores em ordem de prioridade
+    seletores <- c(
+      "article p", ".article-content p", ".entry-content p", ".post-content p",
+      "article", ".article-content", ".entry-content", ".post-content", 
+      ".content", "main", "p"
+    )
+    
+    conteudo <- ""
+    for (seletor in seletores) {
+      elementos <- rvest::html_nodes(pagina, seletor)
+      if (length(elementos) > 0) {
+        conteudo <- rvest::html_text(elementos, trim = TRUE)
+        conteudo <- paste(conteudo, collapse = " ")
+        if (nchar(conteudo) > 200) break
+      }
+    }
+    
+    # Limpeza básica
+    conteudo <- gsub("\\s+", " ", conteudo)
+    conteudo <- trimws(conteudo)
+    
+    if (nchar(conteudo) < 100) {
+      return("Conteúdo insuficiente")
+    }
+    
+    return(conteudo)
+    
+  }, error = function(e) {
+    return(paste("Erro ao raspar:", e$message))
+  })
+}
+
+# Sua função original com pequenas melhorias
+raspar_todas_noticias_melhorada <- function(links, n_conexoes_limite = 50, pausa_min = 1, pausa_max = 3) {
+  pb <- progressr::progressor(length(links))
+  resultado <- vector("character", length(links))
+  
+  cat("Iniciando raspagem de", length(links), "notícias...\n")
+  
+  for (i in seq_along(links)) {
+    resultado[i] <- raspar_noticia_seguro_simples(links[i])
+    pb(message = paste("Processando", i, "de", length(links)))
+    
+    if (i %% n_conexoes_limite == 0) {
+      closeAllConnections()
+      gc()
+      cat("Limpeza de conexões na iteração", i, "\n")
+    }
+    
+    # Pausa aleatória
+    pausa <- runif(1, pausa_min, pausa_max)
+    Sys.sleep(pausa)
+  }
+  
+  cat("Raspagem concluída!\n")
+  return(resultado)
+}
+
+
+
+
+#identificar erros 
+# 1. IDENTIFICAR E SEPARAR CASOS COM ERRO
+identificar_erros <- function(dataset) {
+  # Padrões de erro comuns
+  padroes_erro <- c(
+    "Erro HTTP: 403",
+    "Erro HTTP: 404", 
+    "Erro HTTP: 401",
+    "Erro HTTP: 500",
+    "Erro HTTP: 502",
+    "Erro HTTP: 503",
+    "Erro ao raspar:",
+    "URL inválida",
+    "Conteúdo insuficiente"
+  )
+  
+  # Criar regex pattern
+  pattern <- paste(padroes_erro, collapse = "|")
+  
+  # Identificar linhas com erro
+  linhas_com_erro <- grepl(pattern, dataset$conteudo, ignore.case = TRUE)
+  
+  # Separar datasets
+  dados_com_erro <- dataset[linhas_com_erro, ]
+  dados_sem_erro <- dataset[!linhas_com_erro, ]
+  
+  cat("📊 Análise dos erros:\n")
+  cat("   Total de registros:", nrow(dataset), "\n")
+  cat("   Com erro:", nrow(dados_com_erro), "\n")
+  cat("   Sem erro:", nrow(dados_sem_erro), "\n\n")
+  
+  # Mostrar tipos de erro
+  if (nrow(dados_com_erro) > 0) {
+    cat("🔍 Tipos de erro encontrados:\n")
+    erros_unicos <- table(dados_com_erro$conteudo)
+    print(head(erros_unicos, 10))
+  }
+  
+  return(list(
+    com_erro = dados_com_erro,
+    sem_erro = dados_sem_erro
+  ))
+}
+
+# 2. FUNÇÃO MELHORADA PARA RETRY COM DIFERENTES ESTRATÉGIAS
+raspar_noticia_retry <- function(url, max_tentativas = 3) {
+  
+  # Validação básica
+  if (is.na(url) || url == "" || is.null(url)) {
+    return("URL inválida")
+  }
+  
+  # Lista de diferentes estratégias
+  estrategias <- list(
+    # Estratégia 1: User-Agent básico
+    list(
+      user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+      headers = list(),
+      timeout = 30
+    ),
+    # Estratégia 2: User-Agent mobile
+    list(
+      user_agent = "Mozilla/5.0 (iPhone; CPU iPhone OS 14_6 like Mac OS X) AppleWebKit/605.1.15",
+      headers = list(
+        "Accept" = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language" = "pt-BR,pt;q=0.9"
+      ),
+      timeout = 45
+    ),
+    # Estratégia 3: Headers mais completos
+    list(
+      user_agent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+      headers = list(
+        "Accept" = "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+        "Accept-Language" = "pt-BR,pt;q=0.9,en;q=0.8",
+        "Accept-Encoding" = "gzip, deflate, br",
+        "Connection" = "keep-alive",
+        "Upgrade-Insecure-Requests" = "1"
+      ),
+      timeout = 60
+    )
+  )
+  
+  # Tentar cada estratégia
+  for (tentativa in 1:min(max_tentativas, length(estrategias))) {
+    result <- tryCatch({
+      
+      estrategia <- estrategias[[tentativa]]
+      
+      cat("   🔄 Tentativa", tentativa, "para:", substr(url, 1, 50), "...\n")
+      
+      # Montar headers
+      all_headers <- c(
+        "User-Agent" = estrategia$user_agent,
+        estrategia$headers
+      )
+      
+      # Fazer requisição
+      response <- httr::GET(
+        url,
+        httr::timeout(estrategia$timeout),
+        do.call(httr::add_headers, as.list(all_headers))
+      )
+      
+      # Verificar status
+      status <- httr::status_code(response)
+      
+      if (status != 200) {
+        cat("   ❌ Status HTTP:", status, "\n")
+        next  # Tentar próxima estratégia
+      }
+      
+      # Parsear HTML
+      pagina <- rvest::read_html(httr::content(response, "text", encoding = "UTF-8"))
+      
+      # Extrair conteúdo (versão simplificada)
+      conteudo <- extrair_conteudo_simples(pagina)
+      
+      if (nchar(conteudo) > 100) {
+        cat("   ✅ Sucesso! Conteúdo extraído:", nchar(conteudo), "caracteres\n")
+        return(conteudo)
+      }
+      
+    }, error = function(e) {
+      cat("   ⚠️  Erro na tentativa", tentativa, ":", e$message, "\n")
+      return(NULL)
+    })
+    
+    # Se conseguiu resultado válido, retornar
+    if (!is.null(result) && nchar(result) > 100) {
+      return(result)
+    }
+    
+    # Pausa entre tentativas
+    if (tentativa < max_tentativas) {
+      pausa <- runif(1, 2, 5)
+      cat("   ⏸️  Pausando", round(pausa, 1), "segundos...\n")
+      Sys.sleep(pausa)
+    }
+  }
+  
+  return(paste("Falha após", max_tentativas, "tentativas"))
+}
+
+# 3. FUNÇÃO SIMPLIFICADA DE EXTRAÇÃO DE CONTEÚDO
+extrair_conteudo_simples <- function(pagina) {
+  # Tentar diferentes seletores
+  seletores <- c(
+    "article p",
+    ".article-content p", 
+    ".entry-content p",
+    ".post-content p",
+    ".content p",
+    "article",
+    ".article-content",
+    ".entry-content", 
+    ".post-content",
+    ".content",
+    "main",
+    "p"
+  )
+  
+  for (seletor in seletores) {
+    elementos <- rvest::html_nodes(pagina, seletor)
+    if (length(elementos) > 0) {
+      conteudo <- rvest::html_text(elementos, trim = TRUE)
+      conteudo <- paste(conteudo, collapse = " ")
+      
+      # Limpeza básica
+      conteudo <- gsub("\\s+", " ", conteudo)
+      conteudo <- trimws(conteudo)
+      
+      if (nchar(conteudo) > 200) {
+        return(conteudo)
+      }
+    }
+  }
+  
+  # Fallback: todo o texto
+  conteudo_total <- rvest::html_text(pagina, trim = TRUE)
+  conteudo_total <- gsub("\\s+", " ", conteudo_total)
+  return(trimws(conteudo_total))
+}
+
+# 4. FUNÇÃO PARA REPROCESSAR APENAS OS ERROS
+reprocessar_erros <- function(dataset_com_erros, pausa_min = 2, pausa_max = 5) {
+  
+  if (nrow(dataset_com_erros) == 0) {
+    cat("✅ Nenhum erro para reprocessar!\n")
+    return(dataset_com_erros)
+  }
+  
+  cat("🔄 Reprocessando", nrow(dataset_com_erros), "links com erro...\n\n")
+  
+  # Progress bar simples
+  pb <- txtProgressBar(min = 0, max = nrow(dataset_com_erros), style = 3)
+  
+  # Reprocessar cada link
+  for (i in 1:nrow(dataset_com_erros)) {
+    
+    cat("\n[", i, "/", nrow(dataset_com_erros), "] ")
+    
+    novo_conteudo <- raspar_noticia_retry(dataset_com_erros$link[i])
+    dataset_com_erros$conteudo[i] <- novo_conteudo
+    
+    # Atualizar progress bar
+    setTxtProgressBar(pb, i)
+    
+    # Pausa entre requisições
+    if (i < nrow(dataset_com_erros)) {
+      pausa <- runif(1, pausa_min, pausa_max)
+      Sys.sleep(pausa)
+    }
+    
+    # Limpeza periódica
+    if (i %% 20 == 0) {
+      closeAllConnections()
+      gc()
+    }
+  }
+  
+  close(pb)
+  cat("\n\n✅ Reprocessamento concluído!\n")
+  
+  return(dataset_com_erros)
+}
+
+# EXEMPLO DE USO:
+
+# 1. Separar erros dos sucessos
+# resultado_separacao <- identificar_erros(noticias_bilionarios_distintas)
+# dados_com_erro <- resultado_separacao$com_erro
+# dados_sem_erro <- resultado_separacao$sem_erro
+
+# 2. Reprocessar apenas os que deram erro
+# dados_reprocessados <- reprocessar_erros(dados_com_erro)
+
+# 3. Combinar os resultados
+# noticias_final <- rbind(dados_sem_erro, dados_reprocessados)
+
+# 4. Verificar novamente se ainda há erros
+# verificacao_final <- identificar_erros(noticias_final)
+# 1. Identificar e separar os casos com erro
+resultado_separacao <- identificar_erros(noticias_bilionarios_distintas)
+dados_com_erro <- resultado_separacao$com_erro  
+dados_sem_erro <- resultado_separacao$sem_erro
+
+# 2. Mostrar alguns exemplos de erro para entender melhor
+head(dados_com_erro[, c("link", "conteudo")], 10)
+
+# 3. Reprocessar apenas os que deram erro
+cat("Iniciando reprocessamento dos erros...\n")
+dados_reprocessados <- reprocessar_erros(dados_com_erro, pausa_min = 3, pausa_max = 6)
+
+saveRDS(dados_reprocessados, "C:/Users/hp/Documents/artigo Trump/Trump papper/Nova pasta com notícias/dadosreprocessados.rds")
+
+# 4. Combinar resultados
+noticias_bilionarios_final <- rbind(dados_sem_erro, dados_reprocessados)
+
+saveRDS(noticias_bilionarios_final, "C:/Users/hp/Documents/artigo Trump/Trump papper/Nova pasta com notícias/noticiasbilinariosfinal.rds")
+
+# 5. Verificar se melhorou
+verificacao_final <- identificar_erros(noticias_bilionarios_final)
+
+
+# salvando as notícias em um bloco de texto  ------------------------------
+
+# Função para formatar uma notícia
+formatar_noticia <- function(titulo, link, data, fonte, cabeçalho, conteudo) {
+  paste0(
+    "Título: ", titulo, "\n",
+    "Link: ", link, "\n",
+    "Data: ", data, "\n",
+    "Fonte: ", fonte, "\n",
+    "Cabeçalho: ", cabeçalho, "\n",
+    "Conteúdo: ", conteudo, "\n\n",
+    strrep("-", 80), "\n\n"
+  )
+}
+
+# Número de notícias por arquivo
+n_por_arquivo <- 400
+
+# Total de notícias
+n_total <- nrow(noticias_bilionarios_final)
+
+# Número de arquivos necessários
+n_arquivos <- ceiling(n_total / n_por_arquivo)
+
+# Loop para dividir e salvar
+for (i in 1:n_arquivos) {
+  # Definindo intervalo de linhas
+  inicio <- ((i - 1) * n_por_arquivo) + 1
+  fim <- min(i * n_por_arquivo, n_total)
+  
+  # Subconjunto da tibble
+  bloco <- noticias_bilionarios_final[inicio:fim, ]
+  
+  # Formatar todas as notícias do bloco
+  noticias_formatadas <- mapply(
+    formatar_noticia,
+    bloco$title,
+    bloco$link,
+    bloco$data_formatada,
+    bloco$source,
+    bloco$snippet,
+    bloco$conteudo,
+    SIMPLIFY = TRUE,
+    USE.NAMES = FALSE
+  )
+  
+  # Texto final para o arquivo
+  texto_final <- paste(noticias_formatadas, collapse = "")
+  
+  # Caminho do arquivo
+  nome_arquivo <- paste0(
+    "C:/Users/hp/Documents/artigo Trump/Trump papper/Nova pasta com notícias/novas_noticias_trump_parte_",
+    i, ".txt"
+  )
+  
+  # Salvar arquivo
+  writeLines(texto_final, nome_arquivo)
+}
+
+#segunda tentativas 
+
+# Nova tentativa com notícias que falharam --------------------------------
+# 1. SEPARAR AS NOTÍCIAS QUE FALHARAM
+separar_noticias_falharam <- function(dataset) {
+  # Identificar notícias que falharam
+  falhas <- grepl("Falha após.*tentativas", dataset$conteudo, ignore.case = TRUE)
+  
+  noticias_falharam <- dataset[falhas, ]
+  noticias_sucesso <- dataset[!falhas, ]
+  
+  cat("📊 Separação das notícias:\n")
+  cat("   Total:", nrow(dataset), "\n")
+  cat("   Que falharam:", nrow(noticias_falharam), "\n")
+  cat("   Com sucesso:", nrow(noticias_sucesso), "\n\n")
+  
+  return(list(
+    falharam = noticias_falharam,
+    sucesso = noticias_sucesso
+  ))
+}
+
+# 2. FUNÇÃO COM ESTRATÉGIAS AVANÇADAS
+raspar_noticia_estrategias_avancadas <- function(url, max_tentativas = 5) {
+  
+  if (is.na(url) || url == "" || is.null(url)) {
+    return(list(conteudo = "URL inválida", estrategia = "nenhuma"))
+  }
+  
+  # Estratégias progressivamente mais agressivas
+  estrategias <- list(
+    
+    # Estratégia 1: Simular navegador real com cookies
+    navegador_real = function(url) {
+      tryCatch({
+        session <- html_session(url, user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"))
+        pagina <- read_html(session)
+        extrair_conteudo_avancado(pagina)
+      }, error = function(e) NULL)
+    },
+    
+    # Estratégia 2: Headers completos simulando Chrome
+    chrome_completo = function(url) {
+      tryCatch({
+        response <- GET(
+          url,
+          timeout(45),
+          add_headers(
+            "User-Agent" = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Accept" = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+            "Accept-Language" = "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+            "Accept-Encoding" = "gzip, deflate, br",
+            "Connection" = "keep-alive",
+            "Upgrade-Insecure-Requests" = "1",
+            "Sec-Fetch-Dest" = "document",
+            "Sec-Fetch-Mode" = "navigate",
+            "Sec-Fetch-Site" = "none",
+            "Sec-Fetch-User" = "?1",
+            "Cache-Control" = "max-age=0"
+          )
+        )
+        
+        if (status_code(response) == 200) {
+          pagina <- read_html(content(response, "text", encoding = "UTF-8"))
+          extrair_conteudo_avancado(pagina)
+        } else {
+          NULL
+        }
+      }, error = function(e) NULL)
+    },
+    
+    # Estratégia 3: Mobile User-Agent
+    mobile_safari = function(url) {
+      tryCatch({
+        response <- GET(
+          url,
+          timeout(60),
+          add_headers(
+            "User-Agent" = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+            "Accept" = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language" = "pt-BR,pt;q=0.9",
+            "Accept-Encoding" = "gzip, deflate, br"
+          )
+        )
+        
+        if (status_code(response) == 200) {
+          pagina <- read_html(content(response, "text", encoding = "UTF-8"))
+          extrair_conteudo_avancado(pagina)
+        } else {
+          NULL
+        }
+      }, error = function(e) NULL)
+    },
+    
+    # Estratégia 4: Tentar diferentes encodings
+    encoding_alternativo = function(url) {
+      tryCatch({
+        response <- GET(
+          url,
+          timeout(30),
+          add_headers("User-Agent" = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36")
+        )
+        
+        if (status_code(response) == 200) {
+          # Tentar diferentes encodings
+          for (enc in c("UTF-8", "latin1", "windows-1252")) {
+            pagina <- tryCatch({
+              read_html(content(response, "text", encoding = enc))
+            }, error = function(e) NULL)
+            
+            if (!is.null(pagina)) {
+              conteudo <- extrair_conteudo_avancado(pagina)
+              if (!is.null(conteudo) && nchar(conteudo) > 200) {
+                return(conteudo)
+              }
+            }
+          }
+        }
+        NULL
+      }, error = function(e) NULL)
+    },
+    
+    # Estratégia 5: Tentar extrair JSON-LD (structured data)
+    json_ld = function(url) {
+      tryCatch({
+        response <- GET(url, timeout(30))
+        if (status_code(response) == 200) {
+          pagina <- read_html(content(response, "text"))
+          scripts <- html_nodes(pagina, "script[type='application/ld+json']")
+          
+          for (script in scripts) {
+            json_text <- html_text(script)
+            json_data <- fromJSON(json_text, flatten = TRUE)
+            
+            # Procurar por conteúdo do artigo
+            if ("articleBody" %in% names(json_data)) {
+              return(json_data$articleBody)
+            }
+            if ("description" %in% names(json_data)) {
+              desc <- json_data$description
+              if (nchar(desc) > 200) return(desc)
+            }
+          }
+        }
+        NULL
+      }, error = function(e) NULL)
+    },
+    
+    # Estratégia 6: Extrair via meta tags
+    meta_tags = function(url) {
+      tryCatch({
+        response <- GET(url, timeout(20))
+        if (status_code(response) == 200) {
+          pagina <- read_html(content(response, "text"))
+          
+          # Tentar diferentes meta tags
+          meta_selectors <- c(
+            "meta[property='og:description']",
+            "meta[name='description']", 
+            "meta[property='article:content']",
+            "meta[name='twitter:description']"
+          )
+          
+          for (selector in meta_selectors) {
+            meta <- html_nodes(pagina, selector)
+            if (length(meta) > 0) {
+              content <- html_attr(meta, "content")
+              if (!is.na(content) && nchar(content) > 100) {
+                return(content)
+              }
+            }
+          }
+        }
+        NULL
+      }, error = function(e) NULL)
+    }
+  )
+  
+  # Tentar cada estratégia
+  for (nome_estrategia in names(estrategias)) {
+    cat("   🔍 Tentando estratégia:", nome_estrategia, "\n")
+    
+    resultado <- estrategias[[nome_estrategia]](url)
+    
+    if (!is.null(resultado) && nchar(resultado) > 100) {
+      cat("   ✅ Sucesso com estratégia:", nome_estrategia, "\n")
+      return(list(
+        conteudo = resultado,
+        estrategia = nome_estrategia,
+        tamanho = nchar(resultado)
+      ))
+    }
+    
+    # Pausa entre tentativas
+    Sys.sleep(runif(1, 1, 3))
+  }
+  
+  cat("   ❌ Todas as estratégias falharam\n")
+  return(list(
+    conteudo = "Falha em todas as estratégias avançadas",
+    estrategia = "nenhuma",
+    tamanho = 0
+  ))
+}
+
+# 3. FUNÇÃO MELHORADA DE EXTRAÇÃO DE CONTEÚDO
+extrair_conteudo_avancado <- function(pagina) {
+  
+  # Seletores mais específicos e agressivos
+  seletores_especificos <- c(
+    # Seletores para sites de notícias brasileiros
+    ".entry-content p", ".post-content p", ".article-content p",
+    ".content-area p", ".single-content p", ".post-entry p",
+    
+    # Seletores para sites internacionais
+    ".story-body p", ".article-body p", ".post-body p",
+    ".content-body p", ".entry-body p", ".main-content p",
+    
+    # Seletores mais genéricos
+    "article p", ".content p", "main p", ".text p",
+    
+    # Containers principais
+    "article", ".entry-content", ".post-content", ".article-content",
+    ".story-body", ".article-body", ".content", "main"
+  )
+  
+  # Tentar cada seletor
+  for (seletor in seletores_especificos) {
+    elementos <- html_nodes(pagina, seletor)
+    
+    if (length(elementos) > 0) {
+      conteudo <- html_text(elementos, trim = TRUE)
+      conteudo <- paste(conteudo, collapse = " ")
+      
+      # Limpeza avançada
+      conteudo <- limpar_texto_avancado(conteudo)
+      
+      if (nchar(conteudo) > 300) {
+        return(conteudo)
+      }
+    }
+  }
+  
+  # Fallback: extrair todo o texto e tentar filtrar
+  texto_completo <- html_text(pagina, trim = TRUE)
+  return(limpar_texto_avancado(texto_completo))
+}
+
+# 4. LIMPEZA AVANÇADA DE TEXTO
+limpar_texto_avancado <- function(texto) {
+  if (is.na(texto) || texto == "") return("")
+  
+  # Limpezas básicas
+  texto <- gsub("\\s+", " ", texto)
+  texto <- gsub("[\n\r\t]+", " ", texto)
+  
+  # Remover padrões comuns de navegação e publicidade
+  padroes_remover <- c(
+    "Compartilhe.*?(Facebook|Twitter|WhatsApp|LinkedIn).*?",
+    "Siga.*?(Facebook|Twitter|Instagram).*?",
+    "Assine.*?newsletter.*?",
+    "Cadastre-se.*?gratuit.*?",
+    "PUBLICIDADE.*?",
+    "CONTINUA APÓS.*?PUBLICIDADE.*?",
+    "Leia também:.*?",
+    "Veja mais:.*?",
+    "Relacionadas:.*?",
+    "Tags:.*?",
+    "Categorias:.*?",
+    "Menu.*?(principal|navegação).*?",
+    "Copyright.*?\\d{4}.*?",
+    "Todos os direitos reservados.*?",
+    "Este site usa cookies.*?"
+  )
+  
+  for (padrao in padroes_remover) {
+    texto <- gsub(padrao, "", texto, ignore.case = TRUE, perl = TRUE)
+  }
+  
+  # Remover excesso de pontuação
+  texto <- gsub("[\\.]{3,}", "...", texto)
+  texto <- gsub("[\\!]{2,}", "!", texto)
+  texto <- gsub("[\\?]{2,}", "?", texto)
+  
+  # Trim e limitação de tamanho
+  texto <- trimws(texto)
+  
+  if (nchar(texto) > 20000) {
+    texto <- substr(texto, 1, 20000)
+    texto <- paste0(texto, "... [conteúdo truncado]")
+  }
+  
+  return(texto)
+}
+
+# 5. FUNÇÃO PRINCIPAL PARA REPROCESSAR AS NOTÍCIAS DIFÍCEIS
+reprocessar_noticias_dificeis <- function(dataset_falharam, pausa_min = 3, pausa_max = 8) {
+  
+  if (nrow(dataset_falharam) == 0) {
+    cat("✅ Nenhuma notícia para reprocessar!\n")
+    return(dataset_falharam)
+  }
+  
+  cat("🚀 Iniciando reprocessamento avançado de", nrow(dataset_falharam), "notícias difíceis...\n\n")
+  
+  # Preparar resultado
+  resultado <- dataset_falharam
+  resultado$estrategia_usada <- NA
+  resultado$tamanho_conteudo <- NA
+  
+  # Progress bar
+  pb <- txtProgressBar(min = 0, max = nrow(dataset_falharam), style = 3)
+  
+  sucessos <- 0
+  
+  for (i in 1:nrow(dataset_falharam)) {
+    
+    cat("\n[", i, "/", nrow(dataset_falharam), "] ", substr(dataset_falharam$link[i], 1, 60), "...\n")
+    
+    # Tentar estratégias avançadas
+    resultado_raspagem <- raspar_noticia_estrategias_avancadas(dataset_falharam$link[i])
+    
+    # Atualizar dados
+    resultado$conteudo[i] <- resultado_raspagem$conteudo
+    resultado$estrategia_usada[i] <- resultado_raspagem$estrategia
+    resultado$tamanho_conteudo[i] <- resultado_raspagem$tamanho
+    
+    # Contar sucessos
+    if (resultado_raspagem$estrategia != "nenhuma") {
+      sucessos <- sucessos + 1
+    }
+    
+    # Atualizar progress bar
+    setTxtProgressBar(pb, i)
+    
+    # Pausa entre requisições
+    if (i < nrow(dataset_falharam)) {
+      pausa <- runif(1, pausa_min, pausa_max)
+      Sys.sleep(pausa)
+    }
+    
+    # Limpeza periódica de conexões
+    if (i %% 20 == 0) {
+      closeAllConnections()
+      gc()
+      cat("\n🧹 Limpeza de memória na iteração", i, "\n")
+    }
+    
+    # Checkpoint a cada 100 itens
+    if (i %% 100 == 0) {
+      saveRDS(resultado[1:i, ], paste0("checkpoint_avancado_", i, ".rds"))
+      cat("\n💾 Checkpoint salvo na posição", i, "\n")
+    }
+  }
+  
+  close(pb)
+  
+  cat("\n\n📊 Resultados do reprocessamento avançado:\n")
+  cat("   Total processado:", nrow(dataset_falharam), "\n")
+  cat("   Novos sucessos:", sucessos, "\n")
+  cat("   Taxa de sucesso:", round(sucessos/nrow(dataset_falharam)*100, 1), "%\n")
+  
+  # Mostrar estratégias que funcionaram
+  if (sucessos > 0) {
+    estrategias_sucesso <- table(resultado$estrategia_usada[!is.na(resultado$estrategia_usada) & resultado$estrategia_usada != "nenhuma"])
+    cat("\n🎯 Estratégias mais eficazes:\n")
+    print(estrategias_sucesso)
+  }
+  
+  return(resultado)
+}
+
+# 1. Separar as notícias que falharam
+separacao <- separar_noticias_falharam(noticias_bilionarios_final)
+noticias_dificeis <- separacao$falharam
+noticias_ja_ok <- separacao$sucesso
+
+# 2. Verificar as notícias difíceis
+cat("Primeiras URLs que falharam:\n")
+head(noticias_dificeis[, c("link", "conteudo")], 5)
+
+# 3. Executar reprocessamento com estratégias avançadas
+noticias_reprocessadas <- reprocessar_noticias_dificeis(
+  noticias_dificeis, 
+  pausa_min = 4,   # Pausa maior para ser mais respeitoso
+  pausa_max = 8
+)
+
+# 4. Combinar todos os resultados
+noticias_bilionarios_completo <- rbind(noticias_ja_ok, noticias_reprocessadas)
+
+# 5. Análise final
+cat("📈 Análise final:\n")
+cat("Total de notícias:", nrow(noticias_bilionarios_completo), "\n")
+
+# Verificar quantas ainda falharam
+ainda_falharam <- sum(grepl("Falha", noticias_bilionarios_completo$conteudo))
+cat("Ainda com falha:", ainda_falharam, "\n")
+cat("Taxa de sucesso final:", round((nrow(noticias_bilionarios_completo) - ainda_falharam) / nrow(noticias_bilionarios_completo) * 100, 1), "%\n")
+
+# 1. SEPARAR AS NOTÍCIAS QUE FALHARAM
+separar_noticias_falharam <- function(dataset) {
+  # Identificar notícias que falharam
+  falhas <- grepl("Falha após.*tentativas", dataset$conteudo, ignore.case = TRUE)
+  
+  noticias_falharam <- dataset[falhas, ]
+  noticias_sucesso <- dataset[!falhas, ]
+  
+  cat("📊 Separação das notícias:\n")
+  cat("   Total:", nrow(dataset), "\n")
+  cat("   Que falharam:", nrow(noticias_falharam), "\n")
+  cat("   Com sucesso:", nrow(noticias_sucesso), "\n\n")
+  
+  return(list(
+    falharam = noticias_falharam,
+    sucesso = noticias_sucesso
+  ))
+}
+
+# incluindo as poucas notícias que deram certo no dataset maior -----------
+
+# Separar notícias que deram certo (conteúdo foi extraído)
+noticias_sem_sucesso <- noticias_reprocessadas[noticias_reprocessadas$tamanho_conteudo == 0, ]
+
+noticias_sucesso <- dados_reprocessados[dados_reprocessados$conteudo != "Falha em todas as estratégias avançadas", ]
+
+# Combinar com o dataset maior
+noticias_completas <- rbind(noticias_bilionarios_final, noticias_sucesso)
+
+# Remover duplicatas se houver (baseado no link)
+noticias_completas <- noticias_completas[!duplicated(noticias_completas$link), ]
+
+
+
+# Tentando pela última vez com código fornecido pelo deep seek ------------
+# Função principal para raspar uma notícia
+# Função de diagnóstico para entender as falhas
+diagnosticar_link <- function(url) {
+  cat("Testando URL:", url, "\n")
+  
+  tryCatch({
+    # Testar diferentes abordagens
+    headers1 <- c("User-Agent" = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+    headers2 <- c("User-Agent" = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                  "Accept" = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+    
+    # Tentativa 1: Headers simples
+    cat("  Tentativa 1 - Headers básicos...\n")
+    response1 <- GET(url, headers = headers1, timeout(30))
+    cat("  Status code:", status_code(response1), "\n")
+    
+    if (status_code(response1) == 200) {
+      pagina <- read_html(response1)
+      titulo <- pagina %>% html_nodes("title") %>% html_text()
+      cat("  Título encontrado:", substr(titulo, 1, 50), "...\n")
+      
+      # Tentar extrair conteúdo
+      paragrafos <- pagina %>% html_nodes("p") %>% html_text()
+      cat("  Parágrafos encontrados:", length(paragrafos), "\n")
+      if (length(paragrafos) > 0) {
+        cat("  Primeiro parágrafo:", substr(paragrafos[1], 1, 50), "...\n")
+      }
+      return(TRUE)
+    }
+    
+    # Tentativa 2: Headers completos
+    cat("  Tentativa 2 - Headers completos...\n")
+    response2 <- GET(url, headers = headers2, timeout(30))
+    cat("  Status code:", status_code(response2), "\n")
+    
+    if (status_code(response2) == 200) {
+      return(TRUE)
+    }
+    
+    return(FALSE)
+    
+  }, error = function(e) {
+    cat("  ERRO:", e$message, "\n")
+    return(FALSE)
+  })
+}
+
+# Testar os primeiros links problemáticos
+links_teste <- head(noticias_sem_sucesso$link, 10)
+
+cat("=== DIAGNÓSTICO DOS LINKS ===\n")
+for (i in 1:length(links_teste)) {
+  cat("\n--- Link", i, "---\n")
+  sucesso <- diagnosticar_link(as.character(links_teste[i]))
+  cat("Resultado:", ifelse(sucesso, "SUCESSO", "FALHA"), "\n")
+}
+
+# Estratégia melhorada com múltiplas tentativas e métodos diferentes
+raspar_noticia_melhorado <- function(url, max_tentativas = 5) {
+  cat("  Raspar:", substr(url, 1, 60), "...\n")
+  
+  # Headers variados para evitar bloqueio
+  headers_list <- list(
+    c("User-Agent" = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"),
+    c("User-Agent" = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"),
+    c("User-Agent" = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"),
+    c("User-Agent" = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:89.0) Gecko/20100101 Firefox/89.0")
+  )
+  
+  for (tentativa in 1:max_tentativas) {
+    tryCatch({
+      cat("    Tentativa", tentativa, "...\n")
+      
+      # Usar headers diferentes em cada tentativa
+      headers <- headers_list[[min(tentativa, length(headers_list))]]
+      
+      # Configurações de requisição
+      response <- GET(url, 
+                      headers = headers,
+                      timeout(45),  # Aumentar timeout
+                      config = list(followlocation = TRUE))
+      
+      cat("    Status:", status_code(response), "\n")
+      
+      if (status_code(response) == 200) {
+        pagina <- read_html(response)
+        
+        # Estratégia hierárquica de extração
+        estrategias <- list(
+          # 1. Procurar por seletores específicos de artigos
+          function() {
+            seletores <- c("article", ".article-content", ".post-content", ".entry-content", "main")
+            for (sel in seletores) {
+              conteudo <- pagina %>% html_nodes(sel) %>% html_text() %>% trimws()
+              if (nchar(conteudo) > 200) return(conteudo)
+            }
+            return("")
+          },
+          
+          # 2. Extrair todos os parágrafos significativos
+          function() {
+            paragrafos <- pagina %>% 
+              html_nodes("p") %>% 
+              html_text() %>% 
+              trimws() %>% 
+              gsub("\\s+", " ", .)
+            paragrafos <- paragrafos[nchar(paragrafos) > 50]
+            if (length(paragrafos) >= 3) {
+              return(paste(paragrafos, collapse = " "))
+            }
+            return("")
+          },
+          
+          # 3. Extrair divs com conteúdo
+          function() {
+            divs <- pagina %>% 
+              html_nodes("div") %>% 
+              html_text() %>% 
+              trimws() %>% 
+              gsub("\\s+", " ", .)
+            divs <- divs[nchar(divs) > 500]  # Só divs grandes
+            if (length(divs) > 0) {
+              return(divs[1])  # Retorna a maior
+            }
+            return("")
+          }
+        )
+        
+        # Tentar cada estratégia
+        for (estrategia in estrategias) {
+          conteudo <- estrategia()
+          if (nchar(conteudo) > 100) {
+            cat("    ✓ Conteúdo extraído (", nchar(conteudo), " caracteres)\n")
+            return(conteudo)
+          }
+        }
+      } else if (status_code(response) == 403) {
+        cat("    ⚠ 403 Forbidden - Pode estar bloqueado\n")
+      } else if (status_code(response) == 404) {
+        cat("    ⚠ 404 Not Found - Link quebrado\n")
+      }
+      
+    }, error = function(e) {
+      cat("    ⚠ Erro:", e$message, "\n")
+    })
+    
+    # Pausa progressiva entre tentativas
+    Sys.sleep(tentativa * 3)
+  }
+  
+  return(NA_character_)
+}
+
+# Testar a função melhorada
+cat("\n=== TESTANDO FUNÇÃO MELHORADA ===\n")
+for (i in 1:3) {
+  url <- as.character(links_teste[i])
+  cat("\nTeste", i, ":\n")
+  resultado <- raspar_noticia_melhorado(url)
+  if (!is.na(resultado)) {
+    cat("✓ SUCESSO - Tamanho:", nchar(resultado), "caracteres\n")
+  } else {
+    cat("✗ FALHA\n")
+  }
+}
+
+
+# Tentando usar outra abordagem -------------------------------------------
+# Teste rápido para ver status dos links
+verificar_links <- function(dataset, max_testes = 20) {
+  links <- head(dataset$link, max_testes)
+  
+  resultados <- data.frame(
+    url = character(),
+    status = numeric(),
+    stringsAsFactors = FALSE
+  )
+  
+  for (i in 1:length(links)) {
+    url <- as.character(links[i])
+    cat("Testando", i, ":", substr(url, 1, 50), "...\n")
+    
+    tryCatch({
+      response <- HEAD(url, timeout(30))
+      status <- status_code(response)
+      cat("  Status:", status, "\n")
+      
+      resultados <- rbind(resultados, data.frame(url = url, status = status))
+      
+    }, error = function(e) {
+      cat("  Erro:", e$message, "\n")
+      resultados <- rbind(resultados, data.frame(url = url, status = 999))
+    })
+    
+    Sys.sleep(3)  # Pausa entre testes
+  }
+  
+  return(resultados)
+}
+
+status_links <- verificar_links(noticias_sem_sucesso)
+table(status_links$status)
+
+# Executar verificação:
+# status_links <- verificar_links(noticias_sem_sucesso)
+# table(status_links$status)
+
+# Salvar como CSV
+write.csv(noticias_sem_sucesso, "C:/Users/hp/Documents/artigo Trump/Trump papper/Nova pasta com notícias/Notíciasimpossíveisderaspar/noticias_para_python.csv", row.names = FALSE, fileEncoding = "UTF-8")
+saveRDS(noticias_sem_sucesso, "C:/Users/hp/Documents/artigo Trump/Trump papper/Nova pasta com notícias/Notíciasimpossíveisderaspar.rds")
+
